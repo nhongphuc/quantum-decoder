@@ -66,13 +66,34 @@ class UnionFindDecoder:
     """
     
     def __init__(self, distance: int):
-        """
-        Args:
-            distance: Code distance d (logical qubit lives on d×d lattice)
-        """
-        self.distance = distance
-        self.n_physical_qubits = d * d  # Simplified counting; adjust for exact geometry
-        self.n_stabilizers = 2 * d * d  # X and Z stabilizers
+            """
+            Initialize a rotated planar surface-code decoder.
+
+            Args:
+                distance: Odd code distance (d >= 3).
+            """
+            if not isinstance(distance, (int, np.integer)):
+                raise TypeError("distance must be an integer")
+
+            if distance < 3 or distance % 2 == 0:
+                raise ValueError(
+                    "distance must be an odd integer >= 3"
+                )
+
+            self.distance = int(distance)
+
+            # Rotated planar surface code
+            self.n_physical_qubits = self.distance ** 2
+            self.n_stabilizers = self.distance ** 2 - 1
+
+            # Separate X and Z stabilizer counts
+            self.n_x_stabilizers = (
+                self.n_stabilizers // 2
+            )
+            self.n_z_stabilizers = (
+                self.n_stabilizers // 2
+            )
+
         
     def decode(self, syndrome: np.ndarray) -> np.ndarray:
         """

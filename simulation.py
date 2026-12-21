@@ -4,7 +4,7 @@ Surface Code Simulator for Testing Decoders
 Enables benchmarking decoder threshold performance under depolarizing noise.
 """
 
-from typing import Tuple
+from typing import Tuple, List
 import numpy as np
 from union_find_decoder import UnionFindDecoder
 
