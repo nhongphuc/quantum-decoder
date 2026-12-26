@@ -2,6 +2,8 @@
 
 A Python implementation of the Delfosse-Nickerson Union-Find decoder for surface codes, demonstrating fundamental concepts in fault-tolerant quantum computing.
 
+[![tests](https://github.com/nhongphuc/quantum-decoder/actions/workflows/tests.yml/badge.svg)](https://github.com/nhongphuc/quantum-decoder/actions/workflows/tests.yml)
+
 ## Features
 
 - Clean, modular implementation suitable for teaching and experimentation
