@@ -1,264 +1,295 @@
-"""
-Union-Find Decoder for Surface Codes
-
-Implements the Delfosse-Nickerson algorithm for decoding surface code syndromes.
-Complexity: O(n * α(n)) where n is the number of qubits and α is inverse Ackermann function.
-
-References:
-    - Delfosse & Nickerson, "Almost-linear time decoding algorithm for the surface code" (2017)
-      https://arxiv.org/abs/1709.06218
-    
-Author: Phuc Nguyen, Ph.D.
-"""
-
-from typing import List, Tuple, Dict, Set
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Iterable, List, Sequence, Tuple
 import numpy as np
-from collections import defaultdict
 
+@dataclass(frozen=True)
+class _Edge:
+    u: int
+    v: int
+    qubit: int
+
+class _UnionFind:
+
+    def __init__(self, parity: Sequence[int], is_boundary: Sequence[bool]):
+        n = len(parity)
+        self.parent = list(range(n))
+        self.rank = [0] * n
+        self.parity = [int(x) for x in parity]
+        self.touches_boundary = [bool(x) for x in is_boundary]
+
+    def find(self, item: int) -> int:
+        parent = self.parent[item]
+        if parent != item:
+            self.parent[item] = self.find(parent)
+        return self.parent[item]
+
+    def union(self, left: int, right: int) -> int:
+        left_root = self.find(left)
+        right_root = self.find(right)
+        if left_root == right_root:
+            return left_root
+        if self.rank[left_root] < self.rank[right_root]:
+            left_root, right_root = (right_root, left_root)
+        self.parent[right_root] = left_root
+        self.parity[left_root] ^= self.parity[right_root]
+        self.touches_boundary[left_root] = self.touches_boundary[left_root] or self.touches_boundary[right_root]
+        if self.rank[left_root] == self.rank[right_root]:
+            self.rank[left_root] += 1
+        return left_root
 
 class UnionFind:
-    """Disjoint-set data structure with path compression and union by rank."""
-    
-    def __init__(self, n_elements: int):
-        self.parent = list(range(n_elements))
-        self.rank = [0] * n_elements
-        self.sizes = [1] * n_elements
-        
-    def find(self, x: int) -> int:
-        """Find root with path compression."""
-        if self.parent[x] != x:
-            self.parent[x] = self.find(self.parent[x])
-        return self.parent[x]
-    
-    def union(self, x: int, y: int) -> bool:
-        """Merge sets containing x and y. Returns True if merged, False if already same set."""
-        root_x, root_y = self.find(x), self.find(y)
-        
-        if root_x == root_y:
-            return False
-            
-        # Union by rank
-        if self.rank[root_x] < self.rank[root_y]:
-            root_x, root_y = root_y, root_x
-        
-        self.parent[root_y] = root_x
-        self.sizes[root_x] += self.sizes[root_y]
-        
-        if self.rank[root_x] == self.rank[root_y]:
-            self.rank[root_x] += 1
-            
-        return True
-    
-    def size(self, x: int) -> int:
-        """Return size of set containing x."""
-        return self.sizes[self.find(x)]
 
+    def __init__(self, n_elements: int):
+        if isinstance(n_elements, (bool, np.bool_)) or not isinstance(n_elements, (int, np.integer)):
+            raise TypeError('n_elements must be an integer')
+        if n_elements < 0:
+            raise ValueError('n_elements must be non-negative')
+        self.parent = list(range(int(n_elements)))
+        self.rank = [0] * int(n_elements)
+        self.sizes = [1] * int(n_elements)
+
+    def find(self, item: int) -> int:
+        if not isinstance(item, (int, np.integer)) or not 0 <= item < len(self.parent):
+            raise IndexError('item is outside the disjoint-set forest')
+        if self.parent[item] != item:
+            self.parent[item] = self.find(self.parent[item])
+        return self.parent[item]
+
+    def union(self, left: int, right: int) -> bool:
+        root_left, root_right = (self.find(left), self.find(right))
+        if root_left == root_right:
+            return False
+        if self.rank[root_left] < self.rank[root_right]:
+            root_left, root_right = (root_right, root_left)
+        self.parent[root_right] = root_left
+        self.sizes[root_left] += self.sizes[root_right]
+        if self.rank[root_left] == self.rank[root_right]:
+            self.rank[root_left] += 1
+        return True
+
+    def size(self, item: int) -> int:
+        return self.sizes[self.find(item)]
 
 class UnionFindDecoder:
-    """
-    Union-Find decoder for surface codes.
-    
-    Algorithm:
-    1. Initialize singleton clusters at each syndrome defect
-    2. Iteratively grow clusters by merging neighboring ones
-    3. When a cluster contains even parity (can be resolved independently), apply correction
-    4. Repeat until all defects are matched and corrected
-    """
-    
+
     def __init__(self, distance: int):
-            """
-            Initialize a rotated planar surface-code decoder.
+        if isinstance(distance, (bool, np.bool_)) or not isinstance(distance, (int, np.integer)):
+            raise TypeError('distance must be an integer')
+        if distance < 3 or distance % 2 == 0:
+            raise ValueError('distance must be an odd integer >= 3')
+        self.distance = int(distance)
+        self.n_physical_qubits = self.distance ** 2
+        self.n_x_stabilizers = (self.n_physical_qubits - 1) // 2
+        self.n_z_stabilizers = (self.n_physical_qubits - 1) // 2
+        self.n_stabilizers = self.n_x_stabilizers + self.n_z_stabilizers
+        self.H_X, self.H_Z = self._build_stabilizer_matrices()
+        self.h_x = self.H_X
+        self.h_z = self.H_Z
+        self._validate_code_geometry()
+        self.logical_x = np.zeros(self.n_physical_qubits, dtype=np.uint8)
+        self.logical_x[:self.distance] = 1
+        self.logical_z = np.zeros(self.n_physical_qubits, dtype=np.uint8)
+        self.logical_z[::self.distance] = 1
+        self._x_graph = self._build_decoding_graph(self.H_Z)
+        self._z_graph = self._build_decoding_graph(self.H_X)
 
-            Args:
-                distance: Odd code distance (d >= 3).
-            """
-            if not isinstance(distance, (int, np.integer)):
-                raise TypeError("distance must be an integer")
+    def _build_stabilizer_matrices(self) -> Tuple[np.ndarray, np.ndarray]:
+        d = self.distance
+        x_checks: List[List[int]] = []
+        z_checks: List[List[int]] = []
+        for row in range(d - 1):
+            for col in range(d - 1):
+                support = [row * d + col, row * d + col + 1, (row + 1) * d + col, (row + 1) * d + col + 1]
+                (x_checks if (row + col) % 2 == 0 else z_checks).append(support)
+        boundary = {'top': (False, 0), 'bottom': (False, 1), 'left': (True, 1), 'right': (True, 0)}
+        for side, (is_x, offset) in boundary.items():
+            for k in range(offset, d - 1, 2):
+                if side == 'top':
+                    support = [k, k + 1]
+                elif side == 'bottom':
+                    support = [(d - 1) * d + k, (d - 1) * d + k + 1]
+                elif side == 'left':
+                    support = [k * d, (k + 1) * d]
+                else:
+                    support = [k * d + d - 1, (k + 1) * d + d - 1]
+                (x_checks if is_x else z_checks).append(support)
 
-            if distance < 3 or distance % 2 == 0:
-                raise ValueError(
-                    "distance must be an odd integer >= 3"
-                )
+        def to_matrix(checks: Sequence[Sequence[int]]) -> np.ndarray:
+            matrix = np.zeros((len(checks), self.n_physical_qubits), dtype=np.uint8)
+            for row, support in enumerate(checks):
+                matrix[row, list(support)] = 1
+            return matrix
+        return (to_matrix(x_checks), to_matrix(z_checks))
 
-            self.distance = int(distance)
-
-            # Rotated planar surface code
-            self.n_physical_qubits = self.distance ** 2
-            self.n_stabilizers = self.distance ** 2 - 1
-
-            # Separate X and Z stabilizer counts
-            self.n_x_stabilizers = (
-                self.n_stabilizers // 2
-            )
-            self.n_z_stabilizers = (
-                self.n_stabilizers // 2
-            )
-
-        
-    def decode(self, syndrome: np.ndarray) -> np.ndarray:
-        """
-        Decode syndrome to error correction.
-        
-        Args:
-            syndrome: Binary array of shape (n_stabilizers,) indicating which stabilizers flipped
-            
-        Returns:
-            Recovery operation as binary array of shape (n_physical_qubits,)
-        """
-        assert len(syndrome) == self.n_stabilizers, f"Expected {self.n_stabilizers}, got {len(syndrome)}"
-        
-        # Find active syndrome defects (flipped stabilizers)
-        defects = np.where(syndrome)[0].tolist()
-        
-        if len(defects) == 0:
-            return np.zeros(self.n_physical_qubits, dtype=int)
-        
-        # Map defects to spatial locations (simplified: linear indexing)
-        defect_coords = self._defect_to_coordinates(defects)
-        
-        # Union-Find initialization
-        uf = UnionFind(len(defect_coords))
-        
-        # Create adjacency mapping (in practice, computed from lattice geometry)
-        adj_map = self._build_adjacency(defect_coords)
-        
-        # Growth stages
-        max_radius = self.distance // 2
-        corrected_defects = set()
-        corrections = np.zeros(self.n_physical_qubits, dtype=int)
-        
-        for radius in range(max_radius + 1):
-            # Grow clusters up to current radius
-            clusters_grown = self._grow_clusters(uf, defect_coords, adj_map, radius, corrected_defects)
-            
-            # Check for resolvable clusters and apply corrections
-            corrections_resolved = self._resolve_clusters(uf, uf, defect_coords, corrections, corrected_defects)
-            corrections |= corrections_resolved
-            
-            # If all defects resolved, exit early
-            if len(corrected_defects) == len(defect_coords):
-                break
-                
-        return corrections % 2  # Return mod 2 (binary recovery)
-    
-    def _defect_to_coordinates(self, defects: List[int]) -> List[Tuple[int, int]]:
-        """Map syndrome indices to 2D lattice coordinates (implementation-specific)."""
-        coords = []
-        for idx in defects:
-            row = idx // (self.distance * 2)
-            col = idx % (self.distance * 2)
-            coords.append((row, col))
-        return coords
-    
-    def _build_adjacency(self, defect_coords: List[Tuple[int, int]]) -> Dict[int, List[int]]:
-        """Build adjacency map between nearby defects on the lattice."""
-        adj = defaultdict(list)
-        
-        for i, coord_i in enumerate(defect_coords):
-            for j, coord_j in enumerate(defect_coords):
-                if i >= j:
-                    continue
-                dist = abs(coord_i[0] - coord_j[0]) + abs(coord_i[1] - coord_j[1])  # Manhattan distance
-                if dist <= 2:  # Adjacent within radius 2
-                    adj[i].append(j)
-                    adj[j].append(i)
-                    
-        return dict(adj)
-    
-    def _grow_clusters(self, uf: UnionFind, coords: List[Tuple], 
-                       adj_map: Dict[int, List[int]], radius: int, 
-                       corrected: Set[int]):
-        """Grow clusters by merging connected components."""
-        processed = set()
-        for idx in range(len(coords)):
-            if idx in corrected:
+    @staticmethod
+    def _gf2_rank(matrix: np.ndarray) -> int:
+        work = np.asarray(matrix, dtype=np.uint8).copy() & 1
+        rows, cols = work.shape
+        rank = 0
+        for col in range(cols):
+            pivot = next((row for row in range(rank, rows) if work[row, col]), None)
+            if pivot is None:
                 continue
-            parent_idx = uf.find(idx)
-            neighbors = adj_map.get(idx, [])
-            for neighbor in neighbors:
-                if neighbor not in corrected and neighbor not in processed:
-                    uf.union(parent_idx, neighbor)
-            processed.add(idx)
-    
-    def _resolve_clusters(self, uf: UnionFind, uf_instance: UnionFind,
-                          coords: List[Tuple], corrections: np.ndarray,
-                          corrected: Set[int]) -> np.ndarray:
-        """Check clusters for even parity and apply corrections."""
-        new_corrections = np.zeros_like(corrections)
-        
-        # Group by cluster root
-        cluster_members: Dict[int, List[int]] = defaultdict(list)
-        for idx in range(len(coords)):
-            if idx not in corrected:
-                root = uf.find(idx)
-                cluster_members[root].append(idx)
-        
-        # Apply minimal matching within each cluster
-        for root, members in cluster_members.items():
-            if self._is_even_parity(members):
-                # Resolve this cluster: pair up defects minimally
-                correction_chain = self._minimal_matching_correction(members, coords)
-                new_corrections ^= correction_chain
-                corrected.update(members)
-                
-        return new_corrections
-    
-    def _is_even_parity(self, member_indices: List[int]) -> bool:
-        """Check if cluster has even parity (resolvable without boundary)."""
-        return len(member_indices) % 2 == 0
-    
-    def _minimal_matching_correction(self, members: List[int], 
-                                     coords: List[Tuple]) -> np.ndarray:
-        """Compute minimal-weight chain connecting paired defects."""
-        correction = np.zeros(self.n_physical_qubits, dtype=int)
-        
-        if len(members) < 2:
-            return correction
-            
-        # Greedy matching: pair adjacent defects
-        remaining = members.copy()
-        while len(remaining) >= 2:
-            i, j = remaining[0], remaining[1]
-            # Compute shortest path between i-th and j-th defect
-            path = self._shortest_path_between_coords(coords[i], coords[j])
-            path_errors = self._path_to_physical_errors(path)
-            correction ^= path_errors
-            
-            remaining.pop(0)
-            remaining.pop(0)
-            
-        return correction
-    
-    def _shortest_path_between_coords(self, coord_a: Tuple[int, int], 
-                                      coord_b: Tuple[int, int]) -> List[Tuple[int, int]]:
-        """Manhattan shortest path between two points."""
-        path = [coord_a]
-        curr_row, curr_col = coord_a
-        target_row, target_col = coord_b
-        
-        while (curr_row, curr_col) != coord_b:
-            if curr_row < target_row:
-                curr_row += 1
-            elif curr_row > target_row:
-                curr_row -= 1
-            elif curr_col < target_col:
-                curr_col += 1
+            if pivot != rank:
+                work[[rank, pivot]] = work[[pivot, rank]]
+            for row in range(rows):
+                if row != rank and work[row, col]:
+                    work[row] ^= work[rank]
+            rank += 1
+            if rank == rows:
+                break
+        return rank
+
+    def _validate_code_geometry(self) -> None:
+        expected = (self.distance ** 2 - 1) // 2
+        if self.H_X.shape != (expected, self.n_physical_qubits):
+            raise RuntimeError('incorrect number of X stabilizers')
+        if self.H_Z.shape != (expected, self.n_physical_qubits):
+            raise RuntimeError('incorrect number of Z stabilizers')
+        if np.any(self.H_X @ self.H_Z.T & 1):
+            raise RuntimeError('constructed X and Z stabilizers do not commute')
+        if self._gf2_rank(self.H_X) != expected:
+            raise RuntimeError('X stabilizers are not independent')
+        if self._gf2_rank(self.H_Z) != expected:
+            raise RuntimeError('Z stabilizers are not independent')
+        if not np.all(np.isin(self.H_X.sum(axis=0), (1, 2))):
+            raise RuntimeError('invalid X-check incidence in rotated code')
+        if not np.all(np.isin(self.H_Z.sum(axis=0), (1, 2))):
+            raise RuntimeError('invalid Z-check incidence in rotated code')
+
+    def _build_decoding_graph(self, parity_check: np.ndarray) -> Tuple[List[_Edge], int]:
+        n_checks, n_qubits = parity_check.shape
+        edges: List[_Edge] = []
+        n_boundary = 0
+        for qubit in range(n_qubits):
+            incident = np.flatnonzero(parity_check[:, qubit]).tolist()
+            if len(incident) == 2:
+                edges.append(_Edge(incident[0], incident[1], qubit))
+            elif len(incident) == 1:
+                boundary_vertex = n_checks + n_boundary
+                n_boundary += 1
+                edges.append(_Edge(incident[0], boundary_vertex, qubit))
             else:
-                curr_col -= 1
-            path.append((curr_row, curr_col))
-            
-        return path
-    
-    def _path_to_physical_errors(self, path: List[Tuple[int, int]]) -> np.ndarray:
-        """Convert defect path to physical qubit errors along that path."""
-        errors = np.zeros(self.n_physical_qubits, dtype=int)
-        
-        for i in range(len(path) - 1):
-            r1, c1 = path[i]
-            r2, c2 = path[i+1]
-            # Place error on edge midpoint (adjust based on lattice definition)
-            mid_r, mid_c = ((r1+r2)//2, (c1+c2)//2)
-            qubit_idx = min(mid_r * self.distance + mid_c, self.n_physical_qubits - 1)
-            errors[qubit_idx] = 1
-            
-        return errors
+                raise RuntimeError(f'data qubit {qubit} has {len(incident)} incident checks; expected one or two')
+        return (edges, n_checks + n_boundary)
+
+    @staticmethod
+    def _peel(n_checks: int, n_vertices: int, edges: Sequence[_Edge], grown: Sequence[bool], syndrome: np.ndarray, n_qubits: int) -> np.ndarray:
+        adjacency: List[List[Tuple[int, int]]] = [[] for _ in range(n_vertices)]
+        for edge_index, edge in enumerate(edges):
+            if grown[edge_index]:
+                adjacency[edge.u].append((edge.v, edge.qubit))
+                adjacency[edge.v].append((edge.u, edge.qubit))
+        residual = [int(bit) for bit in syndrome] + [0] * (n_vertices - n_checks)
+        recovery = np.zeros(n_qubits, dtype=np.uint8)
+        visited = [False] * n_vertices
+        for start in range(n_vertices):
+            if visited[start]:
+                continue
+            component: List[int] = []
+            stack = [start]
+            visited[start] = True
+            while stack:
+                vertex = stack.pop()
+                component.append(vertex)
+                for neighbor, _ in adjacency[vertex]:
+                    if not visited[neighbor]:
+                        visited[neighbor] = True
+                        stack.append(neighbor)
+            boundary_vertices = [v for v in component if v >= n_checks]
+            root = boundary_vertices[0] if boundary_vertices else component[0]
+            parent = {root: -1}
+            parent_qubit: dict[int, int] = {}
+            order = [root]
+            for vertex in order:
+                for neighbor, qubit in adjacency[vertex]:
+                    if neighbor not in parent:
+                        parent[neighbor] = vertex
+                        parent_qubit[neighbor] = qubit
+                        order.append(neighbor)
+            for vertex in reversed(order[1:]):
+                if vertex < n_checks and residual[vertex]:
+                    recovery[parent_qubit[vertex]] ^= 1
+                    ancestor = parent[vertex]
+                    if ancestor < n_checks:
+                        residual[ancestor] ^= 1
+            if not boundary_vertices and residual[root]:
+                raise RuntimeError('peeling failed: an even, boundary-free cluster has odd residual parity')
+        return recovery
+
+    def _decode_css(self, syndrome: np.ndarray, parity_check: np.ndarray, graph: Tuple[List[_Edge], int]) -> np.ndarray:
+        n_checks = parity_check.shape[0]
+        edges, n_vertices = graph
+        n_boundary = n_vertices - n_checks
+        initial_parity = [int(bit) for bit in syndrome] + [0] * n_boundary
+        is_boundary = [False] * n_checks + [True] * n_boundary
+        uf = _UnionFind(initial_parity, is_boundary)
+        growth = [1 if edge.u >= n_checks or edge.v >= n_checks else 0 for edge in edges]
+        grown = [False] * len(edges)
+        max_rounds = 2 * len(edges) + 1
+        for _ in range(max_rounds):
+            roots = {uf.find(vertex) for vertex in range(n_vertices)}
+            active = {root for root in roots if uf.parity[root] and (not uf.touches_boundary[root])}
+            if not active:
+                break
+            completed: List[Tuple[int, int]] = []
+            made_progress = False
+            for edge_index, edge in enumerate(edges):
+                if grown[edge_index]:
+                    continue
+                root_u = uf.find(edge.u)
+                root_v = uf.find(edge.v)
+                if root_u == root_v:
+                    continue
+                increments = int(root_u in active) + int(root_v in active)
+                if increments:
+                    new_growth = min(2, growth[edge_index] + increments)
+                    if new_growth != growth[edge_index]:
+                        made_progress = True
+                    growth[edge_index] = new_growth
+                    if new_growth == 2:
+                        grown[edge_index] = True
+                        completed.append((edge.u, edge.v))
+            for left, right in completed:
+                uf.union(left, right)
+            if not made_progress:
+                raise RuntimeError('Union-Find growth stalled with unresolved odd clusters')
+        else:
+            raise RuntimeError('Union-Find growth exceeded its iteration bound')
+        roots = {uf.find(vertex) for vertex in range(n_vertices)}
+        unresolved = [root for root in roots if uf.parity[root] and (not uf.touches_boundary[root])]
+        if unresolved:
+            raise RuntimeError('decoding graph contains an unresolved odd cluster')
+        recovery = self._peel(n_checks, n_vertices, edges, grown, syndrome, self.n_physical_qubits)
+        measured = parity_check @ recovery & 1
+        if not np.array_equal(measured, syndrome):
+            raise RuntimeError('internal decoder error: peeled recovery has the wrong syndrome')
+        return recovery
+
+    @staticmethod
+    def _validate_syndrome(syndrome: Iterable[int], expected_length: int, name: str) -> np.ndarray:
+        array = np.asarray(syndrome)
+        if array.ndim != 1 or array.shape[0] != expected_length:
+            raise ValueError(f'{name} must be a one-dimensional array of length {expected_length}; got shape {array.shape}')
+        if not np.all(np.isin(array, (0, 1, False, True))):
+            raise ValueError(f'{name} must contain only binary values 0 and 1')
+        return array.astype(np.uint8, copy=True)
+
+    def decode_z(self, syndrome_x: Iterable[int]) -> np.ndarray:
+        syndrome = self._validate_syndrome(syndrome_x, self.n_x_stabilizers, 'syndrome_x')
+        return self._decode_css(syndrome, self.H_X, self._z_graph)
+
+    def decode_x(self, syndrome_z: Iterable[int]) -> np.ndarray:
+        syndrome = self._validate_syndrome(syndrome_z, self.n_z_stabilizers, 'syndrome_z')
+        return self._decode_css(syndrome, self.H_Z, self._x_graph)
+
+    def decode_pauli(self, syndrome_x: Iterable[int], syndrome_z: Iterable[int]) -> Tuple[np.ndarray, np.ndarray]:
+        recovery_z = self.decode_z(syndrome_x)
+        recovery_x = self.decode_x(syndrome_z)
+        return (recovery_x, recovery_z)
+
+    def qubit_index(self, row: int, col: int) -> int:
+        if not (0 <= row < self.distance and 0 <= col < self.distance):
+            raise IndexError('data-qubit coordinates are outside the code')
+        return row * self.distance + col

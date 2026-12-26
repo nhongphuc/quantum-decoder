@@ -1,92 +1,93 @@
-"""
-Surface Code Simulator for Testing Decoders
+"""Code-capacity Monte Carlo simulation for the rotated planar code.
 
-Enables benchmarking decoder threshold performance under depolarizing noise.
+The simulator samples independent depolarizing Pauli noise, computes the
+actual CSS syndromes from the decoder's stabilizer matrices, decodes both
+sectors, and counts logical failures modulo stabilizers.
 """
 
-from typing import Tuple, List
+from __future__ import annotations
+
+from typing import Iterable, Optional
+
 import numpy as np
+
 from union_find_decoder import UnionFindDecoder
 
 
 class SurfaceCodeSimulator:
-    """Simulates surface code experiments with various noise models."""
-    
-    def __init__(self, distance: int):
-        self.distance = distance
+    """Monte Carlo simulator for perfect-syndrome depolarizing noise."""
+
+    def __init__(self, distance: int, seed: Optional[int] = None):
         self.decoder = UnionFindDecoder(distance)
-        
-    def inject_depolarizing_noise(self, state: np.ndarray, p: float) -> np.ndarray:
-        """Apply depolarizing channel to physical qubits."""
-        noisy_state = state.copy()
-        for i in range(len(state)):
-            if np.random.rand() < p:
-                # Randomly apply X, Y, or Z error
-                error_type = np.random.choice([0, 1, 2])  # X=0, Y=1, Z=2
-                # Simplified: track as bit flips for demonstration
-                noisy_state[i] = (noisy_state[i] + 1) % 2
-        return noisy_state
-    
-    def measure_syndrome(self, error_pattern: np.ndarray) -> np.ndarray:
-        """Measure stabilizer syndrome given error pattern."""
-        n_stabilizers = 2 * self.distance * self.distance
-        syndrome = np.zeros(n_stabilizers, dtype=int)
-        
-        # Simplified: flip syndrome bits proportional to local errors
-        for stab_idx in range(n_stabilizers):
-            involved_qubits = self._stab_gets_affected_by(stab_idx)
-            syndrome[stab_idx] = sum(error_pattern[q] for q in involved_qubits) % 2
-            
-        return syndrome
-    
-    def _stab_gets_affected_by(self, stab_idx: int) -> List[int]:
-        """Return list of physical qubits measured by this stabilizer."""
-        # Simplified mapping; real implementation depends on specific lattice geometry
-        base_idx = (stab_idx % (self.distance * self.distance)) * 4
-        return [base_idx + i for i in range(4) if base_idx + i < self.decoder.n_physical_qubits]
-    
-    def run_round(self, p_error: float) -> Tuple[np.ndarray, np.ndarray]:
-        """Run single QEC round with error rate p."""
-        true_errors = np.zeros(self.decoder.n_physical_qubits, dtype=int)
-        noisy_errors = self.inject_depolarizing_noise(true_errors, p_error)
-        syndrome = self.measure_syndrome(noisy_errors)
-        
-        recovered = self.decoder.decode(syndrome)
-        
-        return syndrome, recovered
-    
-    def benchmark_threshold(self, p_range: np.ndarray, rounds_per_point: int = 1000) -> np.ndarray:
-        """Measure logical error rate across physical error rates."""
-        logical_error_rates = []
-        
-        for p in p_range:
+        self.distance = self.decoder.distance
+        self.rng = np.random.default_rng(seed)
+
+    def sample_depolarizing_errors(self, p: float) -> tuple[np.ndarray, np.ndarray]:
+        """Sample independent depolarizing noise and return (error_x, error_z).
+
+        Each data qubit receives I with probability 1-p and each of X, Y,
+        or Z with probability p/3. Y is represented by both binary masks.
+        """
+        if not np.isscalar(p) or not np.isfinite(p) or not 0.0 <= p <= 1.0:
+            raise ValueError("p must be a finite probability in [0, 1]")
+        paulis = self.rng.choice(
+            4,
+            size=self.decoder.n_physical_qubits,
+            p=[1.0 - float(p), float(p) / 3.0, float(p) / 3.0, float(p) / 3.0],
+        )
+        error_x = np.isin(paulis, (1, 2)).astype(np.uint8)
+        error_z = np.isin(paulis, (2, 3)).astype(np.uint8)
+        return error_x, error_z
+
+    def run_round(self, p_error: float) -> dict[str, np.ndarray | bool]:
+        """Run one perfect-syndrome round and report recovery and logical failure."""
+        error_x, error_z = self.sample_depolarizing_errors(p_error)
+        syndrome_x = (self.decoder.H_X @ error_z) & 1
+        syndrome_z = (self.decoder.H_Z @ error_x) & 1
+
+        recovery_x, recovery_z = self.decoder.decode_pauli(
+            syndrome_x, syndrome_z
+        )
+        residual_x = error_x ^ recovery_x
+        residual_z = error_z ^ recovery_z
+
+        logical_failure = bool(
+            (int(np.dot(residual_x, self.decoder.logical_z)) & 1)
+            or (int(np.dot(residual_z, self.decoder.logical_x)) & 1)
+        )
+        return {
+            "syndrome_x": syndrome_x,
+            "syndrome_z": syndrome_z,
+            "recovery_x": recovery_x,
+            "recovery_z": recovery_z,
+            "logical_failure": logical_failure,
+        }
+
+    def benchmark_threshold(
+        self, p_range: Iterable[float], rounds_per_point: int = 1000
+    ) -> np.ndarray:
+        """Return logical failure rates for each physical error probability."""
+        if isinstance(rounds_per_point, bool) or not isinstance(
+            rounds_per_point, (int, np.integer)
+        ) or rounds_per_point <= 0:
+            raise ValueError("rounds_per_point must be a positive integer")
+
+        rates = []
+        for probability in p_range:
             failures = 0
-            total_logical_weight = 0
-            
-            for _ in range(rounds_per_point):
-                syndrome, recovery = self.run_round(p)
-                
-                # Logical failure occurs when net effect is logical operator
-                residual = (recovery + syndrome.sum()) % 2  # Simplified logic
-                if residual > 0:
-                    failures += 1
-                    
-            logical_err_rate = failures / rounds_per_point
-            logical_error_rates.append(logical_err_rate)
-            
-        return np.array(logical_error_rates)
+            for _ in range(int(rounds_per_point)):
+                result = self.run_round(float(probability))
+                failures += int(result["logical_failure"])
+            rates.append(failures / int(rounds_per_point))
+        return np.asarray(rates, dtype=float)
 
 
 if __name__ == "__main__":
-    # Demo run
-    sim = SurfaceCodeSimulator(distance=5)
-    
-    print("=== Union-Find Decoder Benchmark ===")
-    print(f"Testing with code distance d={sim.distance}")
-    
-    p_values = np.linspace(0.01, 0.15, 15)
-    results = sim.benchmark_threshold(p_values, rounds_per_point=500)
-    
-    print("\np_phys    p_log")
-    for p, p_log in zip(p_values, results):
-        print(f"{p:6.3f}   {p_log:.4f}")
+    simulator = SurfaceCodeSimulator(distance=5, seed=1234)
+    probabilities = np.linspace(0.01, 0.15, 15)
+    logical_rates = simulator.benchmark_threshold(
+        probabilities, rounds_per_point=500
+    )
+    print("p_phys    p_logical")
+    for physical, logical in zip(probabilities, logical_rates):
+        print(f"{physical:6.3f}   {logical:.4f}")
