@@ -1,4 +1,4 @@
-![alt text](https://raw.githubusercontent.com/nhongphuc/quantum-decoder/main/images/nhongphuc/union_find_code_capacity)
+![Union-Find decoder visualization](https://raw.githubusercontent.com/nhongphuc/quantum-decoder/main/images/union_find_code_capacity.png)
 
 # Rotated planar surface-code Union-Find decoder
 
