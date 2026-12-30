@@ -1,3 +1,5 @@
+![alt text](https://raw.githubusercontent.com/nhongphuc/quantum-decoder/main/images/nhongphuc/union_find_code_capacity)
+
 # Rotated planar surface-code Union-Find decoder
 
 A NumPy-only, code-capacity decoder for the odd-distance rotated planar surface code. It constructs the CSS stabilizer matrices, builds the two decoding graphs, performs half-edge Union-Find growth, and peels a spanning forest to produce a recovery with the requested syndrome.
