@@ -1,0 +1,3 @@
+numpy
+pymatching>=2.1
+matplotlib
